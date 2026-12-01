@@ -97,3 +97,65 @@ class Atencion(models.Model):
 
     def __str__(self):
         return f"{self.paciente.rut} - {self.estado} ({self.fecha:%d-%m-%Y %H:%M})"
+
+
+# =====================================================================
+# MODELO SESIONUSUARIO  ->  tabla hospitalapp_sesionusuario
+# Registro de cada sesión web iniciada. Sirve para IDENTIFICAR y
+# ADMINISTRAR las sesiones: quién entró, desde dónde, hasta cuándo dura
+# y si sigue activa o fue cerrada/revocada.
+#
+#  - django_session (de Django) guarda los datos de la sesión, incluidos
+#    el Access y el Refresh Token, con la clave "session_key".
+#  - Esta tabla une esa sesión con el usuario y con el identificador (jti)
+#    del Refresh Token, para poder revocarlo (lista negra de SimpleJWT).
+# =====================================================================
+class SesionUsuario(models.Model):
+
+    MOTIVOS_CIERRE = [
+        ('logout', 'Cerró sesión'),
+        ('revocada', 'Revocada'),
+        ('expirada', 'Expirada'),
+    ]
+
+    # FK: cada sesión pertenece a un usuario. Un usuario puede tener varias
+    # (por ejemplo, una en el PC y otra en el celular).
+    # CASCADE: si se borra el usuario, se borran sus sesiones.
+    usuario = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='sesiones'
+    )
+
+    # Clave de la sesión en django_session (es el valor de la cookie "sessionid").
+    # unique=True: una fila por sesión.
+    clave_sesion = models.CharField(max_length=40, unique=True)
+
+    # jti = identificador único del Refresh Token actual. Cambia cada vez que
+    # el Refresh se renueva (ROTATE_REFRESH_TOKENS). Con él se pone en la
+    # lista negra al cerrar o revocar la sesión.
+    jti_refresh = models.CharField(max_length=255)
+
+    # Desde dónde se conectó (IP) y con qué navegador (User-Agent)
+    ip = models.GenericIPAddressField(null=True, blank=True)
+    navegador = models.CharField(max_length=255, blank=True, default='')
+
+    # Fechas: inicio, último uso (cambia al renovar el token) y vencimiento
+    creada = models.DateTimeField(auto_now_add=True)
+    ultimo_uso = models.DateTimeField(auto_now=True)
+    expira = models.DateTimeField()
+
+    # Estado: activa = True mientras no se cierre, revoque o expire
+    activa = models.BooleanField(default=True)
+    cerrada = models.DateTimeField(null=True, blank=True)
+    motivo_cierre = models.CharField(max_length=10, choices=MOTIVOS_CIERRE, blank=True, default='')
+
+    class Meta:
+        ordering = ['-creada']            # las más recientes primero
+
+    # True si la sesión se puede usar: activa y no vencida
+    @property
+    def vigente(self):
+        return self.activa and self.expira > timezone.now()
+
+    def __str__(self):
+        estado = 'activa' if self.vigente else (self.get_motivo_cierre_display() or 'expirada')
+        return f"{self.usuario.username} - {timezone.localtime(self.creada):%d-%m-%Y %H:%M} ({estado})"
