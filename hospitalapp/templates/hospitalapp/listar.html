@@ -4,7 +4,7 @@
    LISTADO DE PACIENTES
    La vista (listar_pacientes) solo muestra este HTML.
    Los datos se piden con JavaScript a la API:
-        GET /api/pacientes/      (con el token en el encabezado)
+        GET /api/pacientes/      (con la cookie de sesión; la API usa el JWT guardado en ella)
    Con esos datos se arman: el resumen por estado, la tabla
    (computador) y las tarjetas (celular). El buscador y los filtros
    trabajan sobre los datos ya recibidos, sin volver a llamar a la API.

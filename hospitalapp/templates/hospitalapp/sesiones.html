@@ -1,0 +1,163 @@
+{% extends 'hospitalapp/base.html' %}
+{% load static %}
+{% comment %} ====================================================================
+   MIS SESIONES
+   La vista (mis_sesiones) solo muestra este HTML y está protegida con
+   @sesion_web_requerida. Los datos se piden con JavaScript a la API:
+        GET    /api/sesiones/        lista las sesiones (tabla SesionUsuario)
+        DELETE /api/sesiones/{id}/   revoca una sesión
+   Revocar = el Refresh Token de esa sesión pasa a la lista negra y se borra
+   la sesión de Django: ese navegador tiene que iniciar sesión de nuevo.
+   ==================================================================== {% endcomment %}
+
+{% block titulo %}Mis sesiones{% endblock %}
+
+{% block migas %}<span> / Mis sesiones</span>{% endblock %}
+{% block titulo_pagina %}Mis sesiones{% endblock %}
+{% block descripcion %}
+    Cada vez que inicias sesión queda registrada aquí. La sesión dura 30 minutos, aunque cierres el navegador.
+    Si dejaste una abierta en otro computador, puedes revocarla.
+{% endblock %}
+{% block ilustracion %}
+    <img src="{% static 'hospitalapp/img/login-hospital.svg' %}" class="ilustracion-encabezado" alt="Personal médico">
+{% endblock %}
+
+{% block contenido %}
+<section class="tarjeta">
+    <div class="tarjeta-titulo">
+        <span class="burbuja-icono"><span class="hi hi-seguro"></span></span>
+        Sesiones registradas
+    </div>
+
+    <div id="mensaje" role="status" aria-live="polite" hidden></div>
+
+    <div class="table-responsive">
+        <table class="table tabla-pacientes align-middle">
+            <thead>
+                <tr>
+                    <th>Dispositivo</th>
+                    <th>Inicio</th>
+                    <th>Último uso</th>
+                    <th>Vence</th>
+                    <th>Estado</th>
+                    <th class="text-end">Acción</th>
+                </tr>
+            </thead>
+            <tbody id="filas-sesiones">
+                <tr><td colspan="6" class="texto-suave">Cargando sesiones...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endblock %}
+
+{% block script %}
+<script>
+    const cuerpoTabla = document.getElementById('filas-sesiones');
+    const mensaje = document.getElementById('mensaje');
+
+    // Texto y color de la píldora según el estado de la sesión
+    const MOTIVOS = { logout: 'Cerró sesión', revocada: 'Revocada', expirada: 'Expirada' };
+
+    // Crea una celda <td> con texto (textContent: seguro contra XSS)
+    function celda(texto, clase = '') {
+        const td = document.createElement('td');
+        td.textContent = texto;
+        if (clase) td.className = clase;
+        return td;
+    }
+
+    // ---------------------------------------------------------------
+    // GET /api/sesiones/ -> dibuja la tabla
+    // ---------------------------------------------------------------
+    async function cargarSesiones() {
+        const respuesta = await llamarApi('/api/sesiones/');
+        if (!respuesta) return;                    // 401: ya se redirigió al login
+        const sesiones = await leerJson(respuesta);
+
+        if (!respuesta.ok) {
+            mostrarMensaje(mensaje, sesiones.error || 'No se pudieron cargar las sesiones.', 'danger');
+            return;
+        }
+
+        cuerpoTabla.innerHTML = '';
+        sesiones.forEach(function (sesion) {
+            const fila = document.createElement('tr');
+
+            // Dispositivo, IP debajo y etiqueta "Esta sesión"
+            const tdDispositivo = celda(sesion.dispositivo, 'fw-semibold');
+            if (sesion.actual) {
+                const etiqueta = document.createElement('span');
+                etiqueta.className = 'pildora-estado estado-espera ms-2';
+                etiqueta.textContent = 'Esta sesión';
+                tdDispositivo.appendChild(etiqueta);
+            }
+            const ip = document.createElement('div');
+            ip.className = 'texto-suave small fw-normal';
+            ip.textContent = 'IP ' + (sesion.ip || 'desconocida');
+            tdDispositivo.appendChild(ip);
+            fila.appendChild(tdDispositivo);
+            fila.appendChild(celda(formatearFechaHora(sesion.creada)));
+            fila.appendChild(celda(sesion.ultimo_uso.split(' ')[1]));   // solo la hora
+            fila.appendChild(celda(sesion.expira.split(' ')[1]));
+
+
+            // Estado: Activa (verde) o el motivo del cierre
+            const tdEstado = document.createElement('td');
+            const pildora = document.createElement('span');
+            pildora.className = 'pildora-estado ' + (sesion.vigente ? 'estado-atendido' : 'estado-derivado');
+            pildora.textContent = sesion.vigente ? 'Activa' : (MOTIVOS[sesion.motivo_cierre] || 'Expirada');
+            tdEstado.appendChild(pildora);
+            fila.appendChild(tdEstado);
+
+            // Botón Revocar (solo si sigue activa)
+            const tdAccion = document.createElement('td');
+            tdAccion.className = 'text-end';
+            if (sesion.vigente) {
+                const boton = document.createElement('button');
+                boton.type = 'button';
+                boton.className = 'btn-accion peligro';
+                boton.innerHTML = '<i class="bi bi-x-circle"></i> Revocar';
+                boton.addEventListener('click', () => revocar(sesion));
+                tdAccion.appendChild(boton);
+            }
+            fila.appendChild(tdAccion);
+
+            cuerpoTabla.appendChild(fila);
+        });
+    }
+
+    // "2026-11-29 01:53" -> "29-11-2026 01:53"
+    function formatearFechaHora(texto) {
+        const [fecha, hora] = texto.split(' ');
+        return formatearFecha(fecha) + ' ' + hora;
+    }
+
+    // ---------------------------------------------------------------
+    // DELETE /api/sesiones/{id}/ -> revoca la sesión
+    // ---------------------------------------------------------------
+    async function revocar(sesion) {
+        const pregunta = sesion.actual
+            ? 'Es la sesión que estás usando: tendrás que iniciar sesión de nuevo. ¿Revocar?'
+            : '¿Revocar la sesión de ' + sesion.dispositivo + '?';
+        if (!confirm(pregunta)) return;
+
+        const respuesta = await llamarApi(`/api/sesiones/${sesion.id}/`, 'DELETE');
+        if (!respuesta) return;
+        const datos = await leerJson(respuesta);
+
+        if (respuesta.ok) {
+            if (datos.era_la_actual) {
+                window.location.href = '/?sesion=expirada';
+                return;
+            }
+            notificar(datos.mensaje, 'exito');
+            cargarSesiones();
+        } else {
+            notificar(datos.error || 'No se pudo revocar la sesión.', 'error');
+        }
+    }
+
+    cargarSesiones();
+</script>
+{% endblock %}

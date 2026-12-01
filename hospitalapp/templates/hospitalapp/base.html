@@ -12,6 +12,9 @@
     <meta charset="UTF-8">
     <!-- Adapta la página al ancho de celulares y tablets -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- Token CSRF: JavaScript lo envía en el encabezado X-CSRFToken
+         (la cookie csrftoken es HttpOnly, así que no se puede leer desde JS) -->
+    <meta name="csrf-token" content="{{ csrf_token }}">
     <title>{% block titulo %}Inicio{% endblock %} | Hospital · Gestión de Pacientes</title>
 
     <!-- Estilos. La etiqueta "static" arma la ruta a la carpeta hospitalapp/static/.
@@ -50,14 +53,20 @@
                 <a href="{% url 'crear_paciente' %}" class="{% if ruta == 'crear_paciente' %}activo{% endif %}">
                     <i class="bi bi-plus-circle"></i><span class="d-none d-md-inline">Nuevo paciente</span>
                 </a>
+                <a href="{% url 'mis_sesiones' %}" class="{% if ruta == 'mis_sesiones' %}activo{% endif %}">
+                    <i class="bi bi-shield-lock"></i><span class="d-none d-md-inline">Sesiones</span>
+                </a>
+                <a href="/api/docs/" target="_blank" rel="noopener" title="Documentación de la API (Swagger)">
+                    <i class="bi bi-braces"></i><span class="d-none d-lg-inline">API</span>
+                </a>
             </div>
             {% endwith %}
 
-            <!-- Usuario conectado (viene de la sesión de Django) y botón para salir -->
-            {% if user.is_authenticated %}
+            <!-- Usuario conectado (se guardó en la sesión de Django al iniciar sesión) y botón para salir -->
+            {% if request.session.usuario %}
             <div class="chip-usuario">
-                <span class="avatar avatar-sm avatar-claro">{{ user.username|slice:":2"|upper }}</span>
-                <span class="d-none d-lg-inline">{{ user.username }}</span>
+                <span class="avatar avatar-sm avatar-claro">{{ request.session.usuario|slice:":2"|upper }}</span>
+                <span class="d-none d-lg-inline">{{ request.session.usuario }}</span>
                 <button type="button" id="btnSalir" class="btn btn-salir btn-sm" title="Cerrar sesión">
                     <i class="bi bi-box-arrow-right"></i><span class="d-none d-sm-inline ms-1">Salir</span>
                 </button>
@@ -111,44 +120,37 @@
          ================================================================ -->
     <script>
         // ---------------------------------------------------------------
-        // obtenerToken(): devuelve el token guardado al iniciar sesión.
-        // Si no existe, envía al usuario al login.
+        // SESIÓN WEB CON JWT
+        // Los tokens (Access y Refresh) NO están en el navegador: quedan
+        // guardados en la sesión de Django. El navegador solo tiene la
+        // cookie "sessionid", que se envía sola en cada petición.
         // ---------------------------------------------------------------
-        function obtenerToken() {
-            const token = sessionStorage.getItem('token');
-            if (!token) {
-                window.location.href = '/';
-            }
-            return token;
-        }
+        const CSRF_TOKEN = document.querySelector('meta[name="csrf-token"]').content;
 
         // ---------------------------------------------------------------
-        // sesionInvalida(): se usa cuando la API responde 401 o 403
-        // (token ausente, inválido o borrado). Limpia y vuelve al login.
+        // sesionInvalida(): la API respondió 401 (sesión vencida o revocada).
+        // Vuelve al login mostrando el aviso.
         // ---------------------------------------------------------------
         function sesionInvalida() {
-            sessionStorage.clear();
-            window.location.href = '/';
+            window.location.href = '/?sesion=expirada';
         }
 
         // ---------------------------------------------------------------
-        // cerrarSesion(): llama a POST /api/logout/ para que el servidor
-        // BORRE el token de la base de datos, y luego limpia el navegador.
+        // cerrarSesion(): POST /web/logout/. El servidor pone el Refresh
+        // Token en la lista negra, marca la sesión como cerrada en la tabla
+        // SesionUsuario y borra la sesión.
         // ---------------------------------------------------------------
         async function cerrarSesion() {
-            const token = sessionStorage.getItem('token');
             try {
-                if (token) {
-                    await fetch('/api/logout/', {
-                        method: 'POST',
-                        headers: { 'Authorization': `Token ${token}` }
-                    });
-                }
+                await fetch('/web/logout/', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'X-CSRFToken': CSRF_TOKEN }
+                });
             } catch (error) {
                 console.error('Error al cerrar sesión:', error);
             } finally {
-                sessionStorage.clear();
-                window.location.href = '/';
+                window.location.href = '/?sesion=cerrada';
             }
         }
 
@@ -252,19 +254,20 @@
          ================================================================ -->
     <script>
         // ---------------------------------------------------------------
-        // llamarApi(url, metodo, cuerpo): hace un fetch a la API con el
-        // encabezado  Authorization: Token <clave>.
+        // llamarApi(url, metodo, cuerpo): hace un fetch a la API.
+        //  - credentials: 'same-origin' -> envía la cookie de sesión. La API
+        //    toma de ahí el Access Token (SessionJWTAuthentication) y lo
+        //    renueva solo si venció.
+        //  - X-CSRFToken: protección CSRF exigida al usar cookies.
         //  - Si se envía "cuerpo", va como JSON.
-        //  - Si la API responde 401/403 (token malo), vuelve al login.
+        //  - Si la API responde 401 (sesión vencida o revocada), vuelve al login.
         // Devuelve la respuesta, o null si no hay sesión válida.
         // ---------------------------------------------------------------
         async function llamarApi(url, metodo = 'GET', cuerpo = null) {
-            const token = obtenerToken();
-            if (!token) return null;
-
             const opciones = {
                 method: metodo,
-                headers: { 'Authorization': `Token ${token}` }
+                credentials: 'same-origin',
+                headers: { 'X-CSRFToken': CSRF_TOKEN }
             };
 
             if (cuerpo !== null) {
@@ -274,7 +277,7 @@
 
             const respuesta = await fetch(url, opciones);
 
-            if (respuesta.status === 401 || respuesta.status === 403) {
+            if (respuesta.status === 401) {
                 sesionInvalida();
                 return null;
             }
