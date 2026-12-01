@@ -3,7 +3,9 @@
 {% comment %} ====================================================================
    PÁGINA DE LOGIN
    - El formulario NO se envía de la forma tradicional: JavaScript lo
-     intercepta, llama a la API  POST /api/login/  y guarda el token.
+     intercepta y llama a  POST /web/login/  (con el token CSRF).
+   - El servidor crea el Access y el Refresh Token y los guarda en la
+     sesión de Django. El navegador solo recibe la cookie "sessionid".
    - Reemplaza el bloque "pagina" completo: el login no lleva la barra
      superior ni el encabezado de las otras páginas.
    ==================================================================== {% endcomment %}
@@ -104,7 +106,17 @@
     });
 
     // ---------------------------------------------------------------
-    // Envío del formulario -> POST /api/login/
+    // Aviso al volver al login (?sesion=expirada o ?sesion=cerrada)
+    // ---------------------------------------------------------------
+    const motivo = new URLSearchParams(window.location.search).get('sesion');
+    if (motivo === 'expirada') {
+        mostrarMensaje(mensaje, 'Tu sesión expiró o fue revocada. Inicia sesión nuevamente.', 'warning');
+    } else if (motivo === 'cerrada') {
+        mostrarMensaje(mensaje, 'Cerraste sesión correctamente.', 'success');
+    }
+
+    // ---------------------------------------------------------------
+    // Envío del formulario -> POST /web/login/
     // ---------------------------------------------------------------
     formulario.addEventListener('submit', async function (event) {
         // 1. Evitar el envío tradicional (que recargaría la página)
@@ -126,23 +138,26 @@
         btnIngresar.disabled = true;   // evita doble envío
 
         try {
-            // 4. Enviar las credenciales a la API en formato JSON
-            const respuesta = await fetch('/api/login/', {
+            // 4. Enviar las credenciales en formato JSON, con el token CSRF
+            const respuesta = await fetch('/web/login/', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                credentials: 'same-origin',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': CSRF_TOKEN
+                },
                 body: JSON.stringify({ username: username, password: password })
             });
             const datos = await respuesta.json();
 
             // 5. Revisar la respuesta según el código HTTP
             if (respuesta.ok) {
-                // 200: guardamos el token. Cada página lo enviará en el encabezado
-                //      Authorization: Token <clave>
-                sessionStorage.setItem('token', datos.token);
+                // 200: la sesión quedó creada en el servidor (cookie sessionid).
+                //      No hay que guardar nada en el navegador.
                 mostrarMensaje(mensaje, datos.mensaje + '. Redirigiendo...', 'success');
                 window.location.href = '/pacientes/';
             } else {
-                // 400 (faltan datos), 401 (credenciales malas) o 429 (demasiados intentos).
+                // 400 (faltan datos), 401 (credenciales malas), 403 (CSRF) o 429 (demasiados intentos).
                 // Se muestra el mensaje exacto que envía la API.
                 campoClave.value = '';
                 mostrarMensaje(mensaje, datos.error || 'No se pudo iniciar sesión.', respuesta.status === 429 ? 'warning' : 'danger');

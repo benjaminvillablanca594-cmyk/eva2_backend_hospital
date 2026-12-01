@@ -18,6 +18,8 @@ from rest_framework import exceptions, status
 from rest_framework.response import Response
 from rest_framework.views import exception_handler
 
+from .autenticacion import TokenRechazado
+
 
 def manejador_errores_api(exc, context):
     """
@@ -43,16 +45,32 @@ def manejador_errores_api(exc, context):
 
     # 2. Reemplazamos el mensaje por uno claro según el tipo de error
     if isinstance(exc, exceptions.NotAuthenticated):
-        # 401: no se envió el encabezado Authorization
-        mensaje = 'No se envió el token. Inicia sesión y envía el encabezado "Authorization: Token <clave>".'
+        # 401: no se envió el Access Token (ni hay sesión web)
+        mensaje = ('No se envió el Access Token. Inicia sesión en POST /api/token/ y envía el '
+                   'encabezado "Authorization: Bearer <access>".')
+
+    elif isinstance(exc, TokenRechazado):
+        # 401: token vencido, inválido, revocado o de otro tipo.
+        # El mensaje ya viene claro desde autenticacion.py
+        mensaje = str(exc.detail)
 
     elif isinstance(exc, exceptions.AuthenticationFailed):
-        # 401: se envió un token, pero no existe (inventado o borrado al cerrar sesión)
-        mensaje = 'Token inválido o expirado. Vuelve a iniciar sesión para obtener uno nuevo.'
+        # 401: cualquier otro problema de autenticación
+        mensaje = 'Token inválido o vencido. Vuelve a iniciar sesión para obtener uno nuevo.'
 
     elif isinstance(exc, exceptions.PermissionDenied):
-        # 403: autenticado, pero sin permiso
-        mensaje = 'No tienes permiso para realizar esta acción.'
+        # 403: falta el token CSRF (petición desde la web) o no hay permiso
+        if 'CSRF' in str(exc.detail):
+            mensaje = 'Falta el token CSRF o no es válido. Recarga la página e inténtalo de nuevo.'
+        else:
+            mensaje = 'No tienes permiso para realizar esta acción.'
+
+    elif isinstance(exc, exceptions.ValidationError):
+        # 400: datos inválidos detectados por un serializer de DRF/SimpleJWT
+        errores = {campo: (mensajes[0] if isinstance(mensajes, list) else str(mensajes))
+                   for campo, mensajes in exc.detail.items()} if isinstance(exc.detail, dict) else {}
+        respuesta.data = {'error': 'Datos inválidos. Revisa los campos indicados.', 'errores': errores}
+        return respuesta
 
     elif isinstance(exc, exceptions.Throttled):
         # 429: demasiados intentos de login (ver DEFAULT_THROTTLE_RATES)

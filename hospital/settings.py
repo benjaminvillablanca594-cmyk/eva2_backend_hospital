@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.0/ref/settings/
 """
 
+from datetime import timedelta
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -40,6 +41,11 @@ INSTALLED_APPS = [
     # Django REST Framework
     'rest_framework',
     'rest_framework.authtoken',
+    # JWT: lista negra para revocar Refresh Tokens (tablas token_blacklist_*)
+    'rest_framework_simplejwt.token_blacklist',
+    # Swagger / OpenAPI: documentación de la API en /api/docs/
+    'drf_spectacular',
+    'drf_spectacular_sidecar',      # archivos de Swagger UI dentro del proyecto (sin internet)
     'hospitalapp',
 ]
 
@@ -136,10 +142,15 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # DJANGO REST FRAMEWORK
 # =====================================================================
 REST_FRAMEWORK = {
-    # Cómo se identifica al usuario en la API: con el encabezado
-    #   Authorization: Token <clave>
+    # Cómo se identifica al usuario en la API (se prueban en orden):
+    #  1. JWTConMensajes: encabezado  Authorization: Bearer <access>
+    #     (Postman y Swagger). Es el JWTAuthentication de SimpleJWT, pero
+    #     responde en español si el token falta, venció o es inválido.
+    #  2. SessionJWTAuthentication: el Access Token guardado en la sesión
+    #     de Django (las páginas web, que solo envían la cookie sessionid).
     'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework.authentication.TokenAuthentication',
+        'hospitalapp.autenticacion.JWTConMensajes',
+        'hospitalapp.autenticacion.SessionJWTAuthentication',
     ],
     # Por defecto TODA la API exige estar autenticado.
     # Las vistas públicas (ej. login) lo indican con AllowAny.
@@ -154,16 +165,108 @@ REST_FRAMEWORK = {
     # Mensajes de error claros y en español para TODA la API
     # (ver hospitalapp/api_errores.py)
     'EXCEPTION_HANDLER': 'hospitalapp.api_errores.manejador_errores_api',
+    # Generador de la documentación OpenAPI (Swagger)
+    'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
 }
 
 
 # =====================================================================
-# SESIÓN WEB (páginas protegidas con @login_required)
+# SWAGGER / OPENAPI (drf-spectacular)
 # =====================================================================
-# Si alguien entra a una página protegida sin sesión, Django lo
-# redirige a esta ruta (nombre definido en hospitalapp/urls.py).
+SPECTACULAR_SETTINGS = {
+    'TITLE': 'API Hospital · Gestión de Pacientes',
+    'DESCRIPTION': (
+        'API REST del hospital: pacientes, historial de atención y sesiones.\n\n'
+        '**Cómo autenticarse con JWT**\n'
+        '1. `POST /api/token/` con usuario y contraseña: entrega el **access** y el **refresh**.\n'
+        '2. Botón **Authorize** → pega el *access* (Swagger envía `Authorization: Bearer <access>`).\n'
+        '3. El Access dura 5 minutos. Para renovarlo: `POST /api/token/refresh/` con el *refresh*.\n'
+        '4. `POST /api/logout/` revoca el Refresh Token (lista negra).\n\n'
+        'Respuestas de error: `{"error": "..."}` y, si son datos inválidos, también `"errores": {campo: mensaje}`.'
+    ),
+    'VERSION': '1.0.0',
+    # Archivos de Swagger UI y ReDoc servidos desde el proyecto
+    'SWAGGER_UI_DIST': 'SIDECAR',
+    'SWAGGER_UI_FAVICON_HREF': 'SIDECAR',
+    'REDOC_DIST': 'SIDECAR',
+    'SWAGGER_UI_SETTINGS': {
+        'persistAuthorization': True,     # recuerda el token al recargar la página
+        'displayRequestDuration': True,   # muestra cuánto tardó cada respuesta
+        'docExpansion': 'list',
+    },
+    # Swagger muestra el formulario de entrada separado del de salida
+    'COMPONENT_SPLIT_REQUEST': True,
+    # No incluir el propio /api/schema/ en la documentación
+    'SERVE_INCLUDE_SCHEMA': False,
+    # En el botón Authorize solo aparece el Bearer Token (la sesión web la usan las páginas)
+    'AUTHENTICATION_WHITELIST': ['hospitalapp.autenticacion.JWTConMensajes'],
+    # Rutas en el mismo orden de urls.py y secciones en este orden
+    'SORT_OPERATIONS': False,
+    'TAGS': [
+        {'name': 'Autenticación JWT', 'description': 'Obtener, renovar y revocar los tokens (Postman / Swagger).'},
+        {'name': 'Pacientes', 'description': 'CRUD de pacientes con validaciones e historial de atención.'},
+        {'name': 'Sesión web', 'description': 'Login de las páginas y administración de sesiones (tabla SesionUsuario).'},
+    ],
+}
+
+
+# =====================================================================
+# JWT (djangorestframework-simplejwt)
+# =====================================================================
+SIMPLE_JWT = {
+    # Access Token: corto, se usa en cada petición a la API
+    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=5),
+    # Refresh Token: más largo, solo sirve para pedir un Access nuevo
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=1),
+    # Al renovar se entrega también un Refresh nuevo...
+    'ROTATE_REFRESH_TOKENS': True,
+    # ...y el anterior queda en la lista negra (ya no sirve)
+    'BLACKLIST_AFTER_ROTATION': True,
+    # Formato del encabezado:  Authorization: Bearer <access>
+    'AUTH_HEADER_TYPES': ('Bearer',),
+    # Guarda en auth_user.last_login la fecha del último inicio de sesión
+    'UPDATE_LAST_LOGIN': True,
+}
+
+
+# =====================================================================
+# SESIONES DJANGO (páginas web)
+# =====================================================================
+# Las sesiones se guardan en la base de datos (tabla django_session).
+# Dentro de la sesión quedan el Access y el Refresh Token; el navegador
+# solo recibe la cookie "sessionid".
+SESSION_ENGINE = 'django.contrib.sessions.backends.db'
+
+# Duración de la sesión: 30 minutos (en segundos)
+SESSION_COOKIE_AGE = 1800
+
+# PERSISTENCIA: la cookie NO se borra al cerrar el navegador. Si se vuelve
+# a abrir antes de los 30 minutos, la sesión sigue activa.
+SESSION_EXPIRE_AT_BROWSER_CLOSE = False
+
+# SEGURIDAD: JavaScript no puede leer la cookie de sesión (protege del XSS)
+SESSION_COOKIE_HTTPONLY = True
+
+# SEGURIDAD: la cookie no viaja en peticiones que vienen de otros sitios
+SESSION_COOKIE_SAMESITE = 'Lax'
+
+# En desarrollo local usamos HTTP. Con HTTPS (producción) debe ser True.
+SESSION_COOKIE_SECURE = False
+
+# La duración no se reinicia en cada petición: dura 30 min desde el login
+SESSION_SAVE_EVERY_REQUEST = False
+
+# Si alguien entra a una página protegida sin sesión, se le envía aquí
+# (nombre definido en hospitalapp/urls.py).
 LOGIN_URL = 'login_pagina'
 
-# SEGURIDAD: la sesión termina al cerrar el navegador, igual que el
-# token guardado en sessionStorage.
-SESSION_EXPIRE_AT_BROWSER_CLOSE = True
+
+# =====================================================================
+# PROTECCIÓN CSRF
+# =====================================================================
+# La página envía el token CSRF en el encabezado X-CSRFToken (lo toma
+# de la etiqueta <meta name="csrf-token"> de base.html).
+CSRF_COOKIE_HTTPONLY = True
+CSRF_COOKIE_SAMESITE = 'Lax'
+# En producción con HTTPS debe ser True
+CSRF_COOKIE_SECURE = False

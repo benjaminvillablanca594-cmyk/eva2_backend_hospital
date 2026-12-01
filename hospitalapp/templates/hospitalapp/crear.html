@@ -70,7 +70,7 @@
         btnGuardar.disabled = true;   // evita guardar dos veces
 
         try {
-            // 3. Enviar a la API:  POST /api/pacientes/  (con token, en JSON)
+            // 3. Enviar a la API:  POST /api/pacientes/  (con la sesión y el token CSRF, en JSON)
             const respuesta = await llamarApi('/api/pacientes/', 'POST', leerDatosPaciente());
             if (!respuesta) return;
             const resultado = await leerJson(respuesta);

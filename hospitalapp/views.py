@@ -5,67 +5,87 @@ import re                      # expresiones regulares (validar RUT, nombre y te
 from datetime import date      # convertir texto "AAAA-MM-DD" a fecha
 
 # --- Herramientas de Django ---
-from django.shortcuts import render
+from django.shortcuts import render, redirect
 from django.http import JsonResponse
-from django.contrib.auth import authenticate, login, logout
-from django.contrib.auth.decorators import login_required
+from django.contrib.auth import authenticate
+from django.contrib.auth.models import update_last_login
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
 from django.db.models import Value
 from django.db.models.functions import Replace, Upper
 from django.utils import timezone
+from django.views.decorators.http import require_POST
 
 # --- Herramientas de Django REST Framework (API) ---
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
+from rest_framework.authentication import SessionAuthentication
 from rest_framework.permissions import AllowAny, IsAuthenticated
-from rest_framework.authentication import TokenAuthentication
 from rest_framework.throttling import ScopedRateThrottle
-from rest_framework.authtoken.models import Token
 
-# --- Nuestros modelos ---
-from .models import Paciente, Atencion
+# --- JWT (djangorestframework-simplejwt) ---
+from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
+from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+
+# --- Documentación Swagger (drf-spectacular) ---
+from drf_spectacular.utils import extend_schema, OpenApiResponse
+from . import schema as doc
+
+# --- Nuestros modelos y la autenticación (autenticacion.py) ---
+from .models import Paciente, Atencion, SesionUsuario
+from .autenticacion import (
+    JWTConMensajes, SessionJWTAuthentication, TokenRechazado, MENSAJES_REFRESH,
+    estado_token, sesion_web_requerida, sesion_valida, iniciar_sesion_web, cerrar_sesion_web,
+    revocar_sesion,
+)
 
 
 # =====================================================================
 # PÁGINA DE LOGIN (pública)
 # =====================================================================
 def login_pagina(request):
-    # Solo muestra el formulario. El inicio de sesión real lo hace
-    # JavaScript llamando a la API /api/login/ (LoginApiView).
+    # Si ya hay una sesión válida (por ejemplo, se cerró el navegador y se
+    # volvió a abrir antes de 30 minutos), se entra directo al listado.
+    if sesion_valida(request):
+        return redirect('listar_pacientes')
+    # Sesión vencida o revocada: se limpia para empezar de cero
+    if request.session.get('access') or request.session.get('refresh'):
+        request.session.flush()
     return render(request, 'hospitalapp/login.html')
 
 
 # =====================================================================
-# PÁGINAS DEL CRUD (protegidas con @login_required)
+# PÁGINAS DEL CRUD (protegidas con el decorador @sesion_web_requerida)
 # Igual que en el proyecto del profesor, estas vistas solo muestran el
-# HTML. Los datos los obtiene JavaScript desde la API enviando el token.
-# @login_required: si no hay sesión iniciada, redirige al login.
+# HTML. Los datos los pide JavaScript a la API; la API toma el JWT
+# guardado en la sesión (SessionJWTAuthentication).
+# @sesion_web_requerida: sin sesión válida redirige al login.
 # =====================================================================
-@login_required
+@sesion_web_requerida
 def listar_pacientes(request):
     return render(request, 'hospitalapp/listar.html')
 
 
-@login_required
+@sesion_web_requerida
 def crear_paciente(request):
     return render(request, 'hospitalapp/crear.html')
 
 
-@login_required
+@sesion_web_requerida
 def detalle_paciente(request, id):
     # Enviamos el id al HTML para que JavaScript sepa qué paciente consultar
     return render(request, 'hospitalapp/detalle.html', {'id': id})
 
 
-@login_required
+@sesion_web_requerida
 def editar_paciente(request, id):
     return render(request, 'hospitalapp/editar.html', {'id': id})
 
 
-@login_required
+@sesion_web_requerida
 def eliminar_paciente(request, id):
     return render(request, 'hospitalapp/eliminar.html', {'id': id})
 
@@ -457,119 +477,244 @@ def respuesta_rut_repetido():
 
 
 # =====================================================================
-# API REST: AUTENTICACIÓN CON TOKEN
+# AUTENTICACIÓN
 # =====================================================================
 # Largo máximo del usuario y la contraseña (los mismos maxlength de login.html).
 # En MySQL, auth_user guarda username como VARCHAR(150) y password como VARCHAR(128).
 MAX_USUARIO = 30
 MAX_CLAVE = 50
 
-class LoginApiView(APIView):
+
+def validar_credenciales(datos):
     """
-    Ruta:  POST /api/login/
-    Recibe:  {"username": "...", "password": "..."}
-    Responde:
-      200 -> {"mensaje", "usuario", "token"}   credenciales correctas
-      400 -> {"error"}                          faltan datos
-      401 -> {"error"}                          usuario o contraseña incorrectos
-      429 -> {"error"}                          más de 5 intentos en un minuto
+    Revisa usuario y contraseña. Devuelve (usuario, None) si son correctos
+    o (None, Response con el error) si no.
+    """
+    username = datos.get('username') if isinstance(datos, dict) else None
+    password = datos.get('password') if isinstance(datos, dict) else None
+
+    # Que vengan ambos campos y que sean texto
+    if not isinstance(username, str) or not isinstance(password, str) \
+            or not username.strip() or not password:
+        return None, Response({'error': 'Debes ingresar usuario y contraseña'},
+                              status=status.HTTP_400_BAD_REQUEST)
+
+    # Largo máximo (mismos límites que el formulario)
+    if len(username) > MAX_USUARIO or len(password) > MAX_CLAVE:
+        return None, Response(
+            {'error': f'El usuario puede tener máximo {MAX_USUARIO} caracteres y la contraseña {MAX_CLAVE}.'},
+            status=status.HTTP_400_BAD_REQUEST)
+
+    # authenticate() compara la contraseña con el hash guardado en auth_user.
+    # SEGURIDAD: el mensaje no dice si falló el usuario o la contraseña.
+    usuario = authenticate(username=username.strip(), password=password)
+    if usuario is None:
+        return None, Response({'error': 'Usuario o contraseña incorrectos'},
+                              status=status.HTTP_401_UNAUTHORIZED)
+    return usuario, None
+
+
+class LoginWebView(APIView):
+    """
+    Ruta:  POST /web/login/        (la usa login.html)
+    Recibe:  {"username": "...", "password": "..."}  + encabezado X-CSRFToken
+    Hace:
+      1. Comprueba usuario y contraseña.
+      2. Crea el Access y el Refresh Token y los guarda en la sesión de Django.
+      3. Registra la sesión en la tabla SesionUsuario.
+    El navegador recibe solo la cookie "sessionid" (dura 30 minutos aunque
+    se cierre el navegador). Los tokens NO viajan al navegador.
+    Responde: 200 correcto · 400 faltan datos · 401 credenciales · 429 muchos intentos
     """
 
-    # El login debe ser público: aún no tenemos token.
-    # authentication_classes = [] evita que un token viejo o inválido
-    # enviado por error bloquee el login con 401.
-    authentication_classes = []
+    authentication_classes = []        # público: todavía no hay sesión
     permission_classes = [AllowAny]
 
-    # SEGURIDAD: máximo 5 intentos por minuto (ver DEFAULT_THROTTLE_RATES
-    # en settings.py). Si se supera, DRF responde 429 automáticamente.
+    # SEGURIDAD: máximo 5 intentos por minuto (DEFAULT_THROTTLE_RATES en settings.py)
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = 'login'
 
+    @extend_schema(
+        tags=['Sesión web'], summary='Iniciar sesión en la web (guarda los JWT en la sesión)',
+        description=('Lo usa login.html. Crea el Access y el Refresh Token, los guarda en la sesión de Django '
+                     '(tabla django_session) y registra la sesión en SesionUsuario. El navegador recibe solo '
+                     'la cookie sessionid, que dura 30 minutos aunque se cierre el navegador. '
+                     'Exige el encabezado X-CSRFToken, por eso desde Swagger usa mejor POST /api/token/.'),
+        request=doc.CredencialesDoc, auth=[],
+        responses={200: doc.LoginWebDoc, 400: doc.ErrorDoc, 401: doc.ErrorDoc,
+                   403: OpenApiResponse(doc.ErrorDoc, description='Falta el token CSRF'), 429: doc.R429},
+    )
     def post(self, request):
+        # SEGURIDAD: el formulario debe enviar el token CSRF
+        SessionAuthentication().enforce_csrf(request)
 
-        # Recibir las credenciales desde el JSON
-        username = request.data.get('username')
-        password = request.data.get('password')
+        usuario, error = validar_credenciales(request.data)
+        if error:
+            return error
 
-        # Validar que vengan ambos campos y que sean texto
-        if not isinstance(username, str) or not isinstance(password, str) \
-                or not username.strip() or not password:
-            return Response({
-                'error': 'Debes ingresar usuario y contraseña'
-            }, status=status.HTTP_400_BAD_REQUEST)
-
-        # Validar largo máximo (mismos límites que el formulario)
-        if len(username) > MAX_USUARIO or len(password) > MAX_CLAVE:
-            return Response({
-                'error': f'El usuario puede tener máximo {MAX_USUARIO} caracteres y la contraseña {MAX_CLAVE}.'
-            }, status=status.HTTP_400_BAD_REQUEST)
-
-        # authenticate() compara la contraseña con el hash guardado en la BD
-        usuario = authenticate(username=username, password=password)
-
-        # SEGURIDAD: el mensaje no dice si falló el usuario o la contraseña,
-        # así no se puede averiguar qué usuarios existen.
-        if usuario is None:
-            return Response({
-                'error': 'Usuario o contraseña incorrectos'
-            }, status=status.HTTP_401_UNAUTHORIZED)
-
-        # 1) Token para la API: se crea uno si el usuario no tiene
-        token, creado = Token.objects.get_or_create(user=usuario)
-
-        # 2) Sesión de Django para las páginas protegidas con @login_required
-        login(request, usuario)
+        registro = iniciar_sesion_web(request, usuario)
 
         return Response({
-            'mensaje': 'Autenticación correcta',
+            'mensaje': 'Inicio de sesión correcto',
             'usuario': usuario.username,
-            'token': token.key
+            'expira': timezone.localtime(registro.expira).strftime('%H:%M'),
         }, status=status.HTTP_200_OK)
+
+
+@require_POST
+def cerrar_sesion(request):
+    """
+    Ruta:  POST /web/logout/       (botón "Salir")
+    Pone el Refresh Token en la lista negra, marca la sesión como cerrada
+    en SesionUsuario y borra la sesión de Django.
+    """
+    cerrar_sesion_web(request)
+    return JsonResponse({'mensaje': 'Sesión cerrada correctamente'})
+
+
+class TokenLoginView(TokenObtainPairView):
+    """
+    Ruta:  POST /api/token/        (Postman / Swagger)
+    Recibe:  {"username": "...", "password": "..."}
+    Responde 200: {"access": "...", "refresh": "..."}
+    Es la vista de SimpleJWT, con límite de 5 intentos por minuto y
+    mensajes en español.
+    """
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'login'
+
+    @extend_schema(
+        tags=['Autenticación JWT'], summary='Iniciar sesión: obtener Access y Refresh Token',
+        description=('Valida usuario y contraseña y entrega los dos tokens JWT. Copia el **access** y pégalo '
+                     'en el botón **Authorize**. Máximo 5 intentos por minuto.'),
+        request=doc.CredencialesDoc, auth=[],
+        responses={200: doc.TokensDoc,
+                   400: OpenApiResponse(doc.ErrorDoc, description='Faltan datos o son muy largos'),
+                   401: OpenApiResponse(doc.ErrorDoc, description='Usuario o contraseña incorrectos'),
+                   429: doc.R429},
+    )
+    def post(self, request, *args, **kwargs):
+        # Mismas validaciones que el login web (faltan datos, largo, credenciales)
+        usuario, error = validar_credenciales(request.data)
+        if error:
+            return error
+
+        # Se crean los dos tokens (el Refresh queda en token_blacklist_outstandingtoken)
+        refresh = RefreshToken.for_user(usuario)
+        update_last_login(None, usuario)               # guarda la fecha en auth_user.last_login
+        return Response({
+            'access': str(refresh.access_token),
+            'refresh': str(refresh),
+        }, status=status.HTTP_200_OK)
+
+
+class TokenRenovarView(TokenRefreshView):
+    """
+    Ruta:  POST /api/token/refresh/
+    Recibe:  {"refresh": "..."}
+    Responde 200: {"access": "...", "refresh": "..."}  (el Refresh anterior queda en la lista negra)
+    Responde 401 si el Refresh venció, fue revocado o es inválido.
+    """
+
+    @extend_schema(
+        tags=['Autenticación JWT'], summary='Renovar el Access Token con el Refresh Token',
+        description=('Entrega un Access nuevo y también un Refresh nuevo (rotación). El Refresh usado queda '
+                     'en la lista negra (token_blacklist_blacklistedtoken) y ya no sirve.'),
+        request=doc.RefreshDoc, auth=[],
+        responses={200: doc.TokensDoc,
+                   400: OpenApiResponse(doc.ErrorDoc, description='No se envió el campo refresh'),
+                   401: OpenApiResponse(doc.ErrorDoc, description='Refresh vencido, revocado, inválido o de otro tipo')},
+    )
+    def post(self, request, *args, **kwargs):
+        refresh = request.data.get('refresh') if isinstance(request.data, dict) else None
+        if not refresh:
+            return Response({'error': MENSAJES_REFRESH['ausente']}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            return super().post(request, *args, **kwargs)
+        except (InvalidToken, TokenError):
+            problema = estado_token(refresh, 'refresh')
+            raise TokenRechazado(MENSAJES_REFRESH.get(problema, MENSAJES_REFRESH['invalido']))
 
 
 class LogoutApiView(APIView):
     """
-    Ruta:  POST /api/logout/        (requiere token)
-    Responde:
-      200 -> {"mensaje"}   token borrado y sesión cerrada
-      401 -> {"error"}     sin token o token inválido
+    Ruta:  POST /api/logout/       (requiere Access Token)
+    Recibe:  {"refresh": "..."}
+    Pone el Refresh Token en la lista negra: ya no podrá renovar el acceso.
     """
 
-    # Usa la configuración por defecto: TokenAuthentication + IsAuthenticated.
-    # Sin token válido responde 401 automáticamente.
-
+    @extend_schema(
+        tags=['Autenticación JWT'], summary='Cerrar sesión: revocar el Refresh Token',
+        description='Pone el Refresh Token en la lista negra. Después ya no se puede renovar el acceso con él.',
+        request=doc.RefreshDoc,
+        responses={200: doc.MensajeDoc, 400: doc.ErrorDoc, 401: doc.R401,
+                   403: OpenApiResponse(doc.ErrorDoc, description='El Refresh Token es de otro usuario')},
+    )
     def post(self, request):
+        refresh = request.data.get('refresh') if isinstance(request.data, dict) else None
+        if not refresh:
+            return Response({'error': MENSAJES_REFRESH['ausente']}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            token = RefreshToken(refresh)
+        except TokenError:
+            problema = estado_token(refresh, 'refresh')
+            raise TokenRechazado(MENSAJES_REFRESH.get(problema, MENSAJES_REFRESH['invalido']))
 
-        # Borrar el token en la BD: queda inválido aunque alguien lo haya copiado
-        request.user.auth_token.delete()
+        # Solo se puede revocar un Refresh Token propio
+        if str(token.get('user_id')) != str(request.user.id):
+            return Response({'error': 'Ese Refresh Token pertenece a otro usuario.'},
+                            status=status.HTTP_403_FORBIDDEN)
 
-        # Cerrar también la sesión de Django (páginas web)
-        logout(request)
+        token.blacklist()
+        return Response({'mensaje': 'Sesión cerrada: el Refresh Token fue revocado.'},
+                        status=status.HTTP_200_OK)
 
+
+class PerfilApiView(APIView):
+    """
+    Ruta:  GET /api/perfil/        (requiere Access Token)
+    Devuelve los datos del usuario dueño del token. Sirve para comprobar
+    que el token funciona: sin token responde 401.
+    """
+
+    @extend_schema(tags=['Autenticación JWT'], summary='Ver el perfil del usuario dueño del token',
+                   responses={200: doc.PerfilDoc, 401: doc.R401})
+    def get(self, request):
+        usuario = request.user
         return Response({
-            'mensaje': 'Sesión cerrada correctamente'
+            'id': usuario.id,
+            'usuario': usuario.username,
+            'nombre': usuario.get_full_name(),
+            'email': usuario.email,
+            'es_administrador': usuario.is_staff,
+            'ultimo_login': timezone.localtime(usuario.last_login).strftime('%Y-%m-%d %H:%M') if usuario.last_login else None,
+            'sesiones_web_activas': usuario.sesiones.filter(activa=True, expira__gt=timezone.now()).count(),
         }, status=status.HTTP_200_OK)
 
 
 # =====================================================================
 # API REST: PACIENTES
-# Solo usuarios con token válido (TokenAuthentication + IsAuthenticated).
-#   - Sin token o token inválido -> 401 automático (DRF)
+# Solo usuarios autenticados (IsAuthenticated). Aceptan:
+#   - Authorization: Bearer <access>      (Postman / Swagger)
+#   - el JWT guardado en la sesión web    (páginas HTML, con CSRF)
+# Sin token, o con token vencido/inválido -> 401
 # =====================================================================
 class PacientesApiView(APIView):
     """
-    Ruta:  /api/pacientes/          (requiere token)
+    Ruta:  /api/pacientes/          (requiere Access Token)
       GET  -> 200: lista de pacientes en JSON
               (opcional ?rut=12345678-5 para buscar por RUT)
       POST -> 201: {"mensaje", "paciente"}   paciente creado "En Espera"
               400: {"error", "errores"}      datos inválidos (detalle por campo)
     """
 
-    authentication_classes = [TokenAuthentication]
+    authentication_classes = [JWTConMensajes, SessionJWTAuthentication]
     permission_classes = [IsAuthenticated]
 
     # GET /api/pacientes/ : listar todos los pacientes
+    @extend_schema(tags=['Pacientes'], summary='Listar pacientes', parameters=[doc.PARAM_RUT],
+                   description='Devuelve todos los pacientes ordenados por ID.',
+                   responses={200: doc.PacienteDoc(many=True), 401: doc.R401})
     def get(self, request):
         pacientes = Paciente.objects.all().order_by('id')
 
@@ -582,6 +727,11 @@ class PacientesApiView(APIView):
         return Response(datos, status=status.HTTP_200_OK)
 
     # POST /api/pacientes/ : crear un paciente nuevo
+    @extend_schema(tags=['Pacientes'], summary='Crear un paciente',
+                   description=('Valida todos los campos (RUT con dígito verificador y sin repetir, fechas, email, '
+                                'teléfono). El paciente queda "En Espera" con su primera atención en el historial.'),
+                   request=doc.PacienteCrearDoc, examples=[doc.EJEMPLO_CREAR],
+                   responses={201: doc.PacienteRespuestaDoc, 400: doc.R400, 401: doc.R401})
     def post(self, request):
         # 1. Validar los datos del paciente y el detalle de atención
         limpios, errores = validar_paciente(request.data)
@@ -612,19 +762,22 @@ class PacientesApiView(APIView):
 
 class PacienteDetalleApiView(APIView):
     """
-    Ruta:  /api/pacientes/{id}/     (requiere token)
+    Ruta:  /api/pacientes/{id}/     (requiere Access Token)
       GET    -> 200: datos del paciente + historial de atención
       PUT    -> 200: actualiza TODOS los datos del paciente
       PATCH  -> 200: actualiza SOLO lo enviado. Se usa para avanzar el estado:
                      {"estado": "Atendido", "detalle_atencion": "..."}
       DELETE -> 200: elimina al paciente (y su historial)
-    Errores: 400 datos inválidos · 404 el id no existe · 401 sin token
+    Errores: 400 datos inválidos · 404 el id no existe · 401 sin token o token vencido
     """
 
-    authentication_classes = [TokenAuthentication]
+    authentication_classes = [JWTConMensajes, SessionJWTAuthentication]
     permission_classes = [IsAuthenticated]
 
     # GET /api/pacientes/<id>/ : consultar un paciente por ID
+    @extend_schema(tags=['Pacientes'], summary='Consultar un paciente por ID (con su historial)',
+                   parameters=[doc.PARAM_ID],
+                   responses={200: doc.PacienteConHistorialDoc, 401: doc.R401, 404: doc.R404})
     def get(self, request, id):
         paciente = buscar_paciente(id)
         if paciente is None:
@@ -673,14 +826,27 @@ class PacienteDetalleApiView(APIView):
         }, status=status.HTTP_200_OK)
 
     # PUT /api/pacientes/<id>/ : actualizar TODOS los datos del paciente
+    @extend_schema(tags=['Pacientes'], summary='Actualizar todos los datos de un paciente',
+                   description='PUT reemplaza todos los datos: hay que enviar todos los campos.',
+                   parameters=[doc.PARAM_ID], request=doc.PacienteEditarDoc, examples=[doc.EJEMPLO_EDITAR],
+                   responses={200: doc.PacienteRespuestaDoc, 400: doc.R400, 401: doc.R401, 404: doc.R404})
     def put(self, request, id):
         return self.actualizar(request, id, parcial=False)
 
     # PATCH /api/pacientes/<id>/ : actualizar SOLO lo enviado (ej: avanzar el estado)
+    @extend_schema(tags=['Pacientes'], summary='Actualizar parte de un paciente o avanzar su estado',
+                   description=('Cambia solo los campos enviados. Para avanzar el estado se envía el estado y el '
+                                'detalle de la atención; queda registrado en el historial.'),
+                   parameters=[doc.PARAM_ID], request=doc.PacienteEstadoDoc, examples=[doc.EJEMPLO_ESTADO],
+                   responses={200: doc.PacienteRespuestaDoc, 400: doc.R400, 401: doc.R401, 404: doc.R404})
     def patch(self, request, id):
         return self.actualizar(request, id, parcial=True)
 
     # DELETE /api/pacientes/<id>/ : eliminar un paciente
+    @extend_schema(tags=['Pacientes'], summary='Eliminar un paciente (y su historial)',
+                   parameters=[doc.PARAM_ID],
+                   responses={200: OpenApiResponse(doc.PacienteRespuestaDoc, description='Eliminado: devuelve los datos borrados'),
+                              401: doc.R401, 404: doc.R404})
     def delete(self, request, id):
         paciente = buscar_paciente(id)
         if paciente is None:
@@ -699,6 +865,103 @@ class PacienteDetalleApiView(APIView):
 
 
 # =====================================================================
+# ADMINISTRACIÓN DE SESIONES ("Mis sesiones")
+# Cada usuario ve las sesiones web que ha abierto y puede revocarlas
+# (por ejemplo, si dejó la sesión abierta en otro computador).
+# =====================================================================
+def nombre_dispositivo(navegador):
+    """'Mozilla/5.0 (Windows NT 10.0...) Chrome/...' -> 'Chrome en Windows'"""
+    texto = navegador or ''
+    if 'Edg/' in texto:
+        programa = 'Edge'
+    elif 'OPR/' in texto or 'Opera' in texto:
+        programa = 'Opera'
+    elif 'Firefox/' in texto:
+        programa = 'Firefox'
+    elif 'Chrome/' in texto:
+        programa = 'Chrome'
+    elif 'Safari/' in texto:
+        programa = 'Safari'
+    elif 'PostmanRuntime' in texto:
+        programa = 'Postman'
+    else:
+        programa = 'Navegador'
+    for clave, sistema in (('Windows', 'Windows'), ('Android', 'Android'), ('iPhone', 'iPhone'),
+                           ('Mac OS', 'macOS'), ('Linux', 'Linux')):
+        if clave in texto:
+            return f'{programa} en {sistema}'
+    return programa
+
+
+def sesion_a_dict(registro, clave_actual):
+    def hora(fecha):
+        return timezone.localtime(fecha).strftime('%Y-%m-%d %H:%M')
+    return {
+        'id': registro.id,
+        'dispositivo': nombre_dispositivo(registro.navegador),
+        'ip': registro.ip,
+        'creada': hora(registro.creada),
+        'ultimo_uso': hora(registro.ultimo_uso),
+        'expira': hora(registro.expira),
+        'vigente': registro.vigente,
+        'motivo_cierre': registro.motivo_cierre if not registro.vigente else '',
+        'actual': registro.clave_sesion == clave_actual,
+    }
+
+
+@sesion_web_requerida
+def mis_sesiones(request):
+    # Página "Mis sesiones" (los datos los pide JavaScript a /api/sesiones/)
+    return render(request, 'hospitalapp/sesiones.html')
+
+
+class SesionesApiView(APIView):
+    """
+    Ruta:  GET /api/sesiones/      (requiere Access Token o sesión web)
+    Lista las últimas 20 sesiones web del usuario (tabla SesionUsuario).
+    """
+
+    @extend_schema(tags=['Sesión web'], summary='Listar mis sesiones web',
+                   description='Últimas 20 sesiones del usuario, registradas en la tabla SesionUsuario.',
+                   responses={200: doc.SesionDoc(many=True), 401: doc.R401})
+    def get(self, request):
+        sesiones = SesionUsuario.objects.filter(usuario=request.user)[:20]
+        clave_actual = request.session.session_key
+        return Response([sesion_a_dict(s, clave_actual) for s in sesiones], status=status.HTTP_200_OK)
+
+
+class SesionDetalleApiView(APIView):
+    """
+    Ruta:  DELETE /api/sesiones/{id}/
+    Revoca una sesión del usuario: su Refresh Token pasa a la lista negra
+    y se borra la sesión de Django. Ese navegador vuelve al login.
+    """
+
+    @extend_schema(tags=['Sesión web'], summary='Revocar una de mis sesiones',
+                   description=('El Refresh Token de esa sesión queda en la lista negra y se borra de '
+                                'django_session: ese navegador tendrá que iniciar sesión de nuevo.'),
+                   responses={200: doc.MensajeDoc,
+                              400: OpenApiResponse(doc.ErrorDoc, description='La sesión ya estaba cerrada'),
+                              401: doc.R401,
+                              404: OpenApiResponse(doc.ErrorDoc, description='No existe o es de otro usuario')})
+    def delete(self, request, id):
+        registro = SesionUsuario.objects.filter(id=id, usuario=request.user).first()
+        if registro is None:
+            return Response({'error': 'Sesión no encontrada'}, status=status.HTTP_404_NOT_FOUND)
+        if not registro.vigente:
+            return Response({'error': 'Esa sesión ya estaba cerrada.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        es_la_actual = registro.clave_sesion == request.session.session_key
+        revocar_sesion(registro, motivo='revocada')
+        if es_la_actual:
+            request.session.flush()
+        return Response({
+            'mensaje': 'Sesión revocada. Ese navegador tendrá que iniciar sesión de nuevo.',
+            'era_la_actual': es_la_actual,
+        }, status=status.HTTP_200_OK)
+
+
+# =====================================================================
 # RUTA DE LA API QUE NO EXISTE (ej: /api/medicos/ o /api/pacientes/abc/)
 # Sin esto Django respondería una página HTML. Así la API siempre
 # responde en JSON, con un mensaje claro.
@@ -709,5 +972,6 @@ def api_ruta_no_encontrada(request, ruta=None):
         mensaje = f'La ruta {request.path} no existe. ¿Falta la barra final? Prueba con {request.path}/'
     else:
         mensaje = (f'La ruta {request.path} no existe en la API. Rutas disponibles: '
-                   '/api/login/, /api/logout/, /api/pacientes/ y /api/pacientes/{id}/')
+                   '/api/token/, /api/token/refresh/, /api/logout/, /api/perfil/, /api/sesiones/, '
+                   '/api/pacientes/ y /api/pacientes/{id}/. Documentación: /api/docs/')
     return JsonResponse({'error': mensaje}, status=404)
